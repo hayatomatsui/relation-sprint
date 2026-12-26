@@ -77,14 +77,16 @@
 
   async function syncRevision(userId, revision, showNotice, rerender) {
     try {
-      const merged = await window.RelationCloud.sync(store);
-      if (cloudState.user?.id !== userId || revision !== localRevision) return;
-      store = merged;
-      hasUnsyncedChanges = false;
+      const original = store;
+      const merged = await window.RelationCloud.sync(original);
+      if (cloudState.user?.id !== userId || store !== original) return;
+      // Import/reset replaces the store. Answers edit it in place during a read.
+      hasUnsyncedChanges = revision !== localRevision;
+      store = hasUnsyncedChanges ? window.RelationCloud.mergeStores(store, merged) : merged;
       saveStore(false);
       updateCloudUI();
       if (rerender) render();
-      if (showNotice) toast("進捗を同期しました");
+      if (showNotice && !hasUnsyncedChanges) toast("進捗を同期しました");
     } catch (_) {
       updateCloudUI();
       if (showNotice) toast("同期できませんでした。端末には保存されています");
