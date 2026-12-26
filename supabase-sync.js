@@ -132,8 +132,8 @@
       const previous = mergeStores(null, remote?.progress);
       if (JSON.stringify(merged) !== JSON.stringify(previous)) {
         // Only replace the version we read. A concurrent edit can be merged on retry.
-        const timestamp = Date.now();
-        const nextTime = timestamp === Date.parse(updatedAt) ? timestamp + 1 : timestamp;
+        // Advance the version even when the device clock is behind another device.
+        const nextTime = Math.max(Date.now(), updatedAt ? Date.parse(updatedAt) + 1 : 0);
         const values = { progress: merged, updated_at: new Date(nextTime).toISOString() };
         const table = client.from("user_progress");
         const write = remote
