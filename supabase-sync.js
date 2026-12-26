@@ -4,7 +4,6 @@
   const config = window.RELATION_SUPABASE || {};
   const listeners = new Set();
   let client = null;
-  let syncTimer = null;
   let latestStore = null;
   let syncing = false;
   let resyncRequested = false;
@@ -136,16 +135,9 @@
       syncing = false;
       if (resyncRequested) {
         resyncRequested = false;
-        queueSync(latestStore);
+        sync(latestStore).catch(() => {});
       }
     }
-  }
-
-  function queueSync(localStore) {
-    latestStore = clone(localStore || blankStore());
-    if (!client || !state.user) return;
-    clearTimeout(syncTimer);
-    syncTimer = setTimeout(() => sync(latestStore).catch(() => {}), 700);
   }
 
   function onStateChange(listener) {
@@ -160,7 +152,6 @@
     signUp,
     signOut,
     sync,
-    queueSync,
     onStateChange,
     mergeStores,
     getState: () => ({ ...state }),

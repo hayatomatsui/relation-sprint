@@ -34,6 +34,7 @@
   let authMode = "signIn";
   let cloudState = { configured: false, user: null, status: "local", message: "この端末に保存中" };
   let activeCloudUserId = null;
+  let hasUnsyncedChanges = false;
 
   function loadStore() {
     try {
@@ -43,19 +44,25 @@
     return { version: 1, records: {}, history: {} };
   }
 
-  function saveStore(sync = true) {
+  function saveStore(markDirty = true) {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(store));
-    if (sync) window.RelationCloud?.queueSync(store);
+    if (markDirty) {
+      hasUnsyncedChanges = true;
+      updateCloudUI();
+    }
   }
 
-  async function syncCloudProgress(showNotice = false) {
+  async function syncCloudProgress(showNotice = false, { rerender = true } = {}) {
     if (!cloudState.user) return;
     try {
       store = await window.RelationCloud.sync(store);
+      hasUnsyncedChanges = false;
       saveStore(false);
-      render();
+      updateCloudUI();
+      if (rerender) render();
       if (showNotice) toast("進捗を同期しました");
     } catch (_) {
+      updateCloudUI();
       if (showNotice) toast("同期できませんでした。端末には保存されています");
     }
   }
@@ -64,9 +71,18 @@
     const label = document.querySelector("#accountLabel");
     if (!label || !accountButton) return;
     accountButton.dataset.status = cloudState.status;
-    if (cloudState.user) label.textContent = cloudState.status === "syncing" ? "同期中" : "同期済み";
-    else label.textContent = cloudState.configured ? "ログイン" : "端末保存";
-    document.querySelector("#syncStatusText")?.replaceChildren(document.createTextNode(cloudState.message));
+    if (cloudState.user) {
+      if (cloudState.status === "syncing") label.textContent = "同期中";
+      else if (hasUnsyncedChanges) label.textContent = "未同期";
+      else label.textContent = "同期済み";
+    } else {
+      label.textContent = cloudState.configured ? "ログイン" : "端末保存";
+    }
+    const statusMessage =
+      cloudState.user && cloudState.status !== "syncing" && hasUnsyncedChanges
+        ? "未同期の変更があります"
+        : cloudState.message;
+    document.querySelector("#syncStatusText")?.replaceChildren(document.createTextNode(statusMessage));
   }
 
   function renderAuthDialog() {
@@ -76,7 +92,8 @@
     document.querySelector("#authDialogTitle").textContent = signedIn ? "アカウント同期" : authMode === "signUp" ? "アカウント作成" : "アカウント同期";
     if (signedIn) {
       document.querySelector("#signedInEmail").textContent = cloudState.user.email || "ログイン済み";
-      document.querySelector("#syncStatusText").textContent = cloudState.message;
+      document.querySelector("#syncStatusText").textContent =
+        cloudState.status !== "syncing" && hasUnsyncedChanges ? "未同期の変更があります" : cloudState.message;
       return;
     }
     const submit = document.querySelector(".auth-submit");
@@ -277,6 +294,7 @@
     state.inSession = true;
     state.summary = false;
     render();
+    syncCloudProgress(false, { rerender: false });
   }
 
   function renderSession() {
@@ -379,7 +397,12 @@
     state.revealed = false;
     state.hint = false;
     state.typed = "";
-    if (state.index >= state.queue.length) state.summary = true;
+    if (state.index >= state.queue.length) {
+      state.summary = true;
+      render();
+      syncCloudProgress(false, { rerender: false });
+      return;
+    }
     render();
   }
 
@@ -539,7 +562,12 @@
     if (action === "set-mode") { state.mode = target.dataset.value; render(); }
     if (action === "set-size") { state.sessionSize = target.dataset.value; render(); }
     if (action === "start-session") startSession();
-    if (action === "exit-session") { state.inSession = false; state.summary = false; render(); }
+    if (action === "exit-session") {
+      state.inSession = false;
+      state.summary = false;
+      render();
+      if (hasUnsyncedChanges) syncCloudProgress();
+    }
     if (action === "toggle-hint") { state.hint = !state.hint; render(); }
     if (action === "reveal-answer") {
       state.typed = document.querySelector("#typeAnswer")?.value || state.typed;
@@ -609,6 +637,7 @@
       settingsDialog.close();
       render();
       toast("進捗をリセットしました");
+      syncCloudProgress();
     }
   });
 
@@ -623,6 +652,7 @@
       settingsDialog.close();
       render();
       toast("進捗を読み込みました");
+      syncCloudProgress();
     } catch (_) {
       toast("このファイルは読み込めませんでした");
     } finally {
