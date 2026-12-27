@@ -35,6 +35,8 @@
   let cloudState = { configured: false, user: null, status: "local", message: "この端末に保存中" };
   let activeCloudUserId = null;
   let hasUnsyncedChanges = false;
+  let localRevision = 0;
+  let pendingSync = null;
 
   function loadStore() {
     try {
@@ -47,20 +49,44 @@
   function saveStore(markDirty = true) {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(store));
     if (markDirty) {
+      localRevision += 1;
       hasUnsyncedChanges = true;
       updateCloudUI();
     }
   }
 
   async function syncCloudProgress(showNotice = false, { rerender = true } = {}) {
-    if (!cloudState.user) return;
+    const userId = cloudState.user?.id;
+    if (!userId) return;
+    while (pendingSync) {
+      if (pendingSync.userId === userId && pendingSync.revision === localRevision) {
+        return pendingSync.result;
+      }
+      await pendingSync.result;
+      if (cloudState.user?.id !== userId) return;
+    }
+    const revision = localRevision;
+    const result = syncRevision(userId, revision, showNotice, rerender);
+    pendingSync = { userId, revision, result };
     try {
-      store = await window.RelationCloud.sync(store);
-      hasUnsyncedChanges = false;
+      await result;
+    } finally {
+      pendingSync = null;
+    }
+  }
+
+  async function syncRevision(userId, revision, showNotice, rerender) {
+    try {
+      const original = store;
+      const merged = await window.RelationCloud.sync(original);
+      if (cloudState.user?.id !== userId || store !== original) return;
+      // Import/reset replaces the store. Answers edit it in place during a read.
+      hasUnsyncedChanges = revision !== localRevision;
+      store = hasUnsyncedChanges ? window.RelationCloud.mergeStores(store, merged) : merged;
       saveStore(false);
       updateCloudUI();
       if (rerender) render();
-      if (showNotice) toast("進捗を同期しました");
+      if (showNotice && !hasUnsyncedChanges) toast("進捗を同期しました");
     } catch (_) {
       updateCloudUI();
       if (showNotice) toast("同期できませんでした。端末には保存されています");
@@ -73,6 +99,7 @@
     accountButton.dataset.status = cloudState.status;
     if (cloudState.user) {
       if (cloudState.status === "syncing") label.textContent = "同期中";
+      else if (["error", "offline"].includes(cloudState.status)) label.textContent = "同期失敗";
       else if (hasUnsyncedChanges) label.textContent = "未同期";
       else label.textContent = "同期済み";
     } else {

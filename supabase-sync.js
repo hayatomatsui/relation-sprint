@@ -4,9 +4,7 @@
   const config = window.RELATION_SUPABASE || {};
   const listeners = new Set();
   let client = null;
-  let latestStore = null;
-  let syncing = false;
-  let resyncRequested = false;
+  let cachedRow = null;
   let state = {
     configured: false,
     user: null,
@@ -15,6 +13,7 @@
   };
 
   function emit(patch = {}) {
+    if ("user" in patch && patch.user?.id !== state.user?.id) cachedRow = null;
     state = { ...state, ...patch };
     listeners.forEach((listener) => listener({ ...state }));
   }
@@ -27,6 +26,13 @@
     return { version: 1, records: {}, history: {} };
   }
 
+  // Supabase may return the same record with a different order of fields.
+  function sameRecord(left, right) {
+    const keys = Object.keys(left);
+    return keys.length === Object.keys(right).length &&
+      keys.every((key) => left[key] === right[key]);
+  }
+
   function mergeStores(localInput, remoteInput) {
     const local = localInput && typeof localInput === "object" ? localInput : blankStore();
     const remote = remoteInput && typeof remoteInput === "object" ? remoteInput : blankStore();
@@ -34,7 +40,8 @@
 
     Object.entries(local.records || {}).forEach(([id, localRecord]) => {
       const remoteRecord = records[id];
-      if (!remoteRecord || (localRecord.lastSeen || 0) >= (remoteRecord.lastSeen || 0)) {
+      if (!remoteRecord || ((localRecord.lastSeen || 0) >= (remoteRecord.lastSeen || 0) &&
+          !sameRecord(localRecord, remoteRecord))) {
         records[id] = localRecord;
       }
     });
@@ -95,48 +102,57 @@
     emit({ user: null, status: "signed_out", message: "ログアウトしました" });
   }
 
-  async function sync(localStore) {
-    latestStore = clone(localStore || blankStore());
-    if (!client || !state.user) return latestStore;
-    if (syncing) {
-      resyncRequested = true;
-      return latestStore;
+  async function readProgress(userId) {
+    const cached = cachedRow;
+    if (cached?.userId === userId) {
+      const { data, error } = await client.from("user_progress")
+        .select("updated_at").eq("user_id", userId).maybeSingle();
+      if (error) throw error;
+      if (!data) return null;
+      if (data.updated_at === cached.updated_at) return cached;
     }
-    syncing = true;
+
+    const { data, error } = await client.from("user_progress")
+      .select("progress, updated_at").eq("user_id", userId).maybeSingle();
+    if (error) throw error;
+    return data;
+  }
+
+  async function sync(localStore) {
+    const local = clone(localStore || blankStore());
+    const userId = state.user?.id;
+    if (!client || !userId) return local;
     emit({ status: "syncing", message: "同期中…" });
 
     try {
-      const { data, error: readError } = await client
-        .from("user_progress")
-        .select("progress, updated_at")
-        .eq("user_id", state.user.id)
-        .maybeSingle();
-      if (readError) throw readError;
+      const remote = await readProgress(userId);
+      if (state.user?.id !== userId) return local;
+      const merged = mergeStores(local, remote?.progress);
+      let updatedAt = remote?.updated_at;
+      const previous = mergeStores(null, remote?.progress);
+      if (JSON.stringify(merged) !== JSON.stringify(previous)) {
+        // Only replace the version we read. A concurrent edit can be merged on retry.
+        // Advance the version even when the device clock is behind another device.
+        const nextTime = Math.max(Date.now(), updatedAt ? Date.parse(updatedAt) + 1 : 0);
+        const values = { progress: merged, updated_at: new Date(nextTime).toISOString() };
+        const table = client.from("user_progress");
+        const write = remote
+          ? table.update(values).eq("user_id", userId).eq("updated_at", updatedAt)
+          : table.insert({ ...values, user_id: userId });
+        const { data, error } = await write.select("updated_at").single();
+        if (error) throw error;
+        updatedAt = data.updated_at;
+      }
 
-      const merged = mergeStores(latestStore, data?.progress);
-      const { error: writeError } = await client.from("user_progress").upsert(
-        {
-          user_id: state.user.id,
-          progress: merged,
-          updated_at: new Date().toISOString(),
-        },
-        { onConflict: "user_id" }
-      );
-      if (writeError) throw writeError;
-
-      latestStore = merged;
+      if (state.user?.id !== userId) return local;
+      cachedRow = updatedAt ? { userId, updated_at: updatedAt, progress: clone(merged) } : null;
       emit({ status: "synced", message: "同期済み" });
       return merged;
     } catch (error) {
+      if (state.user?.id !== userId) return local;
       const offline = !navigator.onLine || error?.message?.includes("Failed to fetch");
       emit({ status: offline ? "offline" : "error", message: offline ? "オフライン：端末に保存中" : "同期できませんでした" });
       throw error;
-    } finally {
-      syncing = false;
-      if (resyncRequested) {
-        resyncRequested = false;
-        sync(latestStore).catch(() => {});
-      }
     }
   }
 
